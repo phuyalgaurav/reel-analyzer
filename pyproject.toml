@@ -1,0 +1,21 @@
+[project]
+name = "reel-analyzer"
+version = "0.2.0"
+description = "Hybrid ingestion and analysis pipeline for short-form video reels."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "av>=17.0.0",
+    "mlx>=0.31.1",
+    "mlx-lm>=0.31.2",
+    "mlx-whisper>=0.4.3",
+    "pillow>=12.2.0",
+    "playwright>=1.58.0",
+    "psycopg2-binary>=2.9.11",
+    "qdrant-client>=1.17.1",
+    "torch",
+    "transformers",
+]
+
+[project.scripts]
+reel-worker = "mac_worker:main"

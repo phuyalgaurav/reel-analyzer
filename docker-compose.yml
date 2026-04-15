@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: reel_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supersecretpassword}
+      POSTGRES_DB: ${POSTGRES_DB:-reels_db}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-admin} -d ${POSTGRES_DB:-reels_db}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: reel_qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  go_scraper:
+    build:
+      context: ./go_scraper
+    container_name: reel_ingestor
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      BUFFER_DIR: /app/buffer
+      CSV_PATH: /app/urls.csv
+      STARTUP_DELAY_SECONDS: ${INGESTOR_STARTUP_DELAY_SECONDS:-0}
+      YT_DLP_FORMAT: ${YT_DLP_FORMAT:-worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst[ext=mp4]/worst}
+    volumes:
+      - ${BUFFER_DIR:-/Volumes/RAMDisk}:/app/buffer
+      - ./urls.csv:/app/urls.csv:ro
+
+volumes:
+  pg_data:
+  qdrant_data:
