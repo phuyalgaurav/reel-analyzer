@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mac_worker import (
+from analyzer.mac_worker import (
     load_source_metadata,
     metadata_path_for_video,
     normalize_keywords,

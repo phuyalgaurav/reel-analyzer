@@ -1,4 +1,8 @@
 from playwright.sync_api import sync_playwright
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+STORAGE_STATE_FILE = BASE_DIR / "tiktok_state.json"
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=False, slow_mo=150, timeout=0)
@@ -12,7 +16,7 @@ with sync_playwright() as p:
         "If needed, do the manual verification and make sure your interests are already selected. Then press Enter... "
     )
 
-    context.storage_state(path="tiktok_state.json", indexed_db=True)
-    print("Saved session to tiktok_state.json")
+    context.storage_state(path=str(STORAGE_STATE_FILE), indexed_db=True)
+    print(f"Saved session to {STORAGE_STATE_FILE}")
 
     input("Press Enter to close...")

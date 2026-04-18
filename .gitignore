@@ -10,7 +10,7 @@ wheels/
 .venv
 
 # Local environment files
-.env
+*.env
 
 # macOS
 .DS_Store
