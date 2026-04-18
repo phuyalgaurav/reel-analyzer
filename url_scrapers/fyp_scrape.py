@@ -100,9 +100,14 @@ STAGNATION_RECOVERY_STEPS = int(os.getenv("STAGNATION_RECOVERY_STEPS", "15"))
 STAGNATION_RECOVERY_WAIT_MS = int(os.getenv("STAGNATION_RECOVERY_WAIT_MS", "120"))
 # 0 means unlimited stagnation recovery attempts in the same session.
 MAX_STAGNATION_RECOVERIES = int(os.getenv("MAX_STAGNATION_RECOVERIES", "0"))
-COMMENT_FETCH_COUNT = int(os.getenv("COMMENT_FETCH_COUNT", "20"))
+# 0 disables comment fetch for maximum speed.
+COMMENT_FETCH_COUNT = int(os.getenv("COMMENT_FETCH_COUNT", "0"))
 COMMENT_FETCH_TIMEOUT_MS = int(os.getenv("COMMENT_FETCH_TIMEOUT_MS", "4500"))
 COMMENT_FETCH_FALLBACK_ENDPOINTS = env_bool("COMMENT_FETCH_FALLBACK_ENDPOINTS", False)
+UPSERT_BATCH_SIZE = int(os.getenv("UPSERT_BATCH_SIZE", "25"))
+HYDRATION_PARSE_EVERY_STEPS = int(os.getenv("HYDRATION_PARSE_EVERY_STEPS", "4"))
+DISMISS_OVERLAYS_EVERY_STEPS = int(os.getenv("DISMISS_OVERLAYS_EVERY_STEPS", "3"))
+STATE_SAVE_EVERY_STEPS = int(os.getenv("STATE_SAVE_EVERY_STEPS", "5"))
 
 LEGACY_JSON_FILE.unlink(missing_ok=True)
 
@@ -378,27 +383,50 @@ def fetch_top_comments(context, reel_id, max_count):
     return []
 
 
-def reel_exists_in_supabase(reel_id):
-    if reel_id in known_existing_reel_ids:
-        return True
+def upsert_records_batch(records):
+    if not records:
+        return 0, 0
 
     try:
         result = (
             supabase.table(SUPABASE_TABLE)
-            .select("reel_id")
-            .eq("reel_id", reel_id)
-            .limit(1)
+            .upsert(records, on_conflict="reel_id", ignore_duplicates=True)
             .execute()
         )
+        inserted = result.data or []
+        inserted_count = len(inserted)
+        duplicate_count = max(0, len(records) - inserted_count)
+        return inserted_count, duplicate_count
+    except APIError as exc:
+        print(f"Batch upsert API error ({len(records)} records): {exc}")
     except Exception as exc:
-        print(f"Could not check existing reel_id={reel_id} in Supabase: {exc}")
-        return False
+        print(f"Batch upsert unexpected error ({len(records)} records): {exc}")
 
-    if result.data:
-        known_existing_reel_ids.add(reel_id)
-        return True
+    # Fallback to per-record upsert to avoid dropping records on transient failures.
+    inserted_count = 0
+    duplicate_count = 0
+    for record in records:
+        try:
+            result = (
+                supabase.table(SUPABASE_TABLE)
+                .upsert(record, on_conflict="reel_id", ignore_duplicates=True)
+                .execute()
+            )
+            if result.data:
+                inserted_count += 1
+            else:
+                duplicate_count += 1
+        except APIError as exc:
+            if is_integrity_duplicate_error(exc):
+                duplicate_count += 1
+                continue
+            print(f"Supabase upsert failed for reel {record.get('reel_id')}: {exc}")
+        except Exception as exc:
+            print(
+                f"Unexpected Supabase upsert error for reel {record.get('reel_id')}: {exc}"
+            )
 
-    return False
+    return inserted_count, duplicate_count
 
 
 def build_insert_payload(record):
@@ -408,7 +436,6 @@ def build_insert_payload(record):
 
 supabase = init_supabase_client()
 session_seen_ids = set()
-known_existing_reel_ids = set()
 pending_items_by_reel_id = {}
 new_rows_saved = [0]
 duplicate_rows_seen = [0]
@@ -443,55 +470,20 @@ with sync_playwright() as p:
     stagnation_recoveries = 0
     step_index = 0
 
-    def ingest_item(item):
+    def prepare_record(item):
         record = extract_record(item)
         if record is None:
-            return
+            return None
 
         reel_id = record["reel_id"]
         if reel_id in session_seen_ids:
-            return
+            return None
 
-        if reel_exists_in_supabase(reel_id):
-            duplicate_rows_seen[0] += 1
-            session_seen_ids.add(reel_id)
-            print(f"Skipping reel {reel_id}: already exists in Supabase.")
-            return
+        if COMMENT_FETCH_COUNT > 0:
+            comments = fetch_top_comments(context, reel_id, COMMENT_FETCH_COUNT)
+            record["comments"] = comments if comments else None
 
-        comments = fetch_top_comments(context, reel_id, COMMENT_FETCH_COUNT)
-        record["comments"] = comments if comments else None
-        payload = build_insert_payload(record)
-
-        try:
-            supabase.table(SUPABASE_TABLE).insert(payload).execute()
-        except APIError as exc:
-            if is_integrity_duplicate_error(exc):
-                duplicate_rows_seen[0] += 1
-                session_seen_ids.add(reel_id)
-                print(f"Skipping reel {reel_id}: already exists (integrity conflict).")
-                return
-            print(f"Supabase insert failed for reel {reel_id}: {exc}")
-            return
-        except Exception as exc:
-            error_text = str(exc).lower()
-            if (
-                "integrity" in error_text
-                or "duplicate key" in error_text
-                or "unique" in error_text
-            ):
-                duplicate_rows_seen[0] += 1
-                session_seen_ids.add(reel_id)
-                print(f"Skipping reel {reel_id}: already exists (integrity conflict).")
-                return
-            print(f"Unexpected Supabase insert error for reel {reel_id}: {exc}")
-            return
-
-        session_seen_ids.add(reel_id)
-        known_existing_reel_ids.add(reel_id)
-        new_rows_saved[0] += 1
-        print(
-            f"Stored reel {reel_id} in Supabase immediately ({new_rows_saved[0]}/{TARGET_COUNT})"
-        )
+        return build_insert_payload(record)
 
     def queue_payload_items(payload):
         found_items = []
@@ -499,7 +491,11 @@ with sync_playwright() as p:
 
         for item in found_items:
             reel_id = to_int(item.get("id"))
-            if reel_id is None or reel_id in session_seen_ids:
+            if (
+                reel_id is None
+                or reel_id in session_seen_ids
+                or reel_id in pending_items_by_reel_id
+            ):
                 continue
             pending_items_by_reel_id[reel_id] = item
 
@@ -509,10 +505,39 @@ with sync_playwright() as p:
 
         queued_items = list(pending_items_by_reel_id.values())
         pending_items_by_reel_id.clear()
-        for item in queued_items:
-            ingest_item(item)
 
-        return len(queued_items)
+        records = []
+        prepared_reel_ids = []
+        for item in queued_items:
+            prepared = prepare_record(item)
+            if prepared is None:
+                continue
+            records.append(prepared)
+            prepared_reel_ids.append(prepared["reel_id"])
+
+        if not records:
+            return 0
+
+        safe_batch_size = max(1, UPSERT_BATCH_SIZE)
+        inserted_count = 0
+        duplicate_count = 0
+        for start in range(0, len(records), safe_batch_size):
+            chunk = records[start : start + safe_batch_size]
+            chunk_inserted, chunk_duplicates = upsert_records_batch(chunk)
+            inserted_count += chunk_inserted
+            duplicate_count += chunk_duplicates
+
+        for reel_id in prepared_reel_ids:
+            session_seen_ids.add(reel_id)
+
+        new_rows_saved[0] += inserted_count
+        duplicate_rows_seen[0] += duplicate_count
+        print(
+            f"Batch upsert: attempted={len(records)} inserted={inserted_count} duplicates={duplicate_count} "
+            f"(total_inserted={new_rows_saved[0]})"
+        )
+
+        return len(records)
 
     def handle_response(response):
         url = response.url
@@ -538,19 +563,31 @@ with sync_playwright() as p:
             previous_inserted_count = new_rows_saved[0]
             previous_duplicates_count = duplicate_rows_seen[0]
 
-            dismiss_overlays(page)
+            if (
+                step_index == 1
+                or step_index % max(1, DISMISS_OVERLAYS_EVERY_STEPS) == 0
+                or stagnant_rounds > 0
+            ):
+                dismiss_overlays(page)
 
-            try:
-                hydration_raw = page.evaluate(
-                    """
-                    () => document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || null
-                    """
-                )
-                if hydration_raw:
-                    hydration_payload = json.loads(hydration_raw)
-                    queue_payload_items(hydration_payload)
-            except Exception:
-                pass
+            should_parse_hydration = (
+                step_index == 1
+                or not pending_items_by_reel_id
+                or step_index % max(1, HYDRATION_PARSE_EVERY_STEPS) == 0
+            )
+
+            if should_parse_hydration:
+                try:
+                    hydration_raw = page.evaluate(
+                        """
+                        () => document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || null
+                        """
+                    )
+                    if hydration_raw:
+                        hydration_payload = json.loads(hydration_raw)
+                        queue_payload_items(hydration_payload)
+                except Exception:
+                    pass
 
             process_pending_items()
 
@@ -566,7 +603,12 @@ with sync_playwright() as p:
             current_inserted = new_rows_saved[0]
             current_seen = len(session_seen_ids)
 
-            persist_storage_state(context, f"round-1-step-{step_index}")
+            if (
+                step_index == 1
+                or round_new_seen > 0
+                or step_index % max(1, STATE_SAVE_EVERY_STEPS) == 0
+            ):
+                persist_storage_state(context, f"round-1-step-{step_index}")
             print(
                 f"Round 1 Step {step_index}: inserted={current_inserted}/{TARGET_COUNT}, "
                 f"seen={current_seen}, +seen={round_new_seen}, +inserted={round_new_inserted}, "
