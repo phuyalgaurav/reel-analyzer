@@ -17,3 +17,6 @@ wheels/
 
 # Runtime output
 *.log
+
+# State files
+url_scrapers/tiktok_state.json
